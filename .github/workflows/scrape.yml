@@ -90,6 +90,38 @@ jobs:
           CF_API_KEY: ${{ secrets.CF_API_KEY }}
         run: python catch_up.py
 
+      # ── Step 2b: Advance the search index ──────────────────────────
+      # 20k ids per run, four runs a day: about 80k rows written, under the
+      # free plan's 100k daily write limit. No-op once the index is ready, or
+      # when the admin key is not configured.
+      - name: Advance the search index
+        if: always()
+        env:
+          CF_WORKER_URL: ${{ secrets.CF_WORKER_URL }}
+          CF_ADMIN_API_KEY: ${{ secrets.CF_ADMIN_API_KEY }}
+        run: |
+          python - <<'PY'
+          import json, os, urllib.request
+
+          base = os.environ.get('CF_WORKER_URL', '').rstrip('/')
+          key = os.environ.get('CF_ADMIN_API_KEY', '')
+          if not base or not key:
+              print('CF_ADMIN_API_KEY is not set; skipping the search-index backfill.')
+              raise SystemExit(0)
+
+          request = urllib.request.Request(
+              f'{base}/api/admin/fts/backfill',
+              data=json.dumps({'batch': 20000}).encode(),
+              headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'},
+              method='POST',
+          )
+          try:
+              with urllib.request.urlopen(request, timeout=120) as response:
+                  print(json.dumps(json.load(response)))
+          except Exception as error:
+              print(f'Search-index backfill skipped: {error}')
+          PY
+
       # ── Step 3: Report ─────────────────────────────────────────────
       - name: Summary
         if: always()

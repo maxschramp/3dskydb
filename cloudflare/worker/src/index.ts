@@ -100,6 +100,19 @@ export default {
       return corsHeaders(await handleCategories(env));
     }
 
+    // ── Admin: search-index backfill (ADMIN_API_KEY only) ──
+    if (path === "/api/admin/fts/backfill" && request.method === "POST") {
+      const adminError = requireAdmin(request, env);
+      if (adminError) return corsHeaders(adminError);
+      return corsHeaders(await handleFtsBackfill(request, env));
+    }
+
+    if (path === "/api/admin/fts/status" && request.method === "GET") {
+      const adminError = requireAdmin(request, env);
+      if (adminError) return corsHeaders(adminError);
+      return corsHeaders(await handleFtsStatus(env));
+    }
+
     // ── POST /api/proxy — forward request to 3dsky.org (bypass GH IP block) ──
     if (path === "/api/proxy" && request.method === "POST") {
       return corsHeaders(await handleProxy(request, env));
@@ -334,23 +347,126 @@ async function handleExists(request: Request, env: Env): Promise<Response> {
   }
 }
 
-/** GET /api/stats */
+/** GET /api/stats — counters, not table scans */
 async function handleStats(env: Env): Promise<Response> {
   try {
-    const total = await env.DB.prepare("SELECT COUNT(*) as c FROM model").first<{ c: number }>();
-    const fetched = await env.DB.prepare("SELECT COUNT(*) as c FROM model WHERE detail_fetched = 1").first<{ c: number }>();
-    const errors = await env.DB.prepare("SELECT COUNT(*) as c FROM scrape_errors").first<{ c: number }>();
-    const images = await env.DB.prepare("SELECT COUNT(*) as c FROM model_image").first<{ c: number }>();
-    const tags = await env.DB.prepare("SELECT COUNT(*) as c FROM tag").first<{ c: number }>();
+    const rows = await env.DB.prepare(
+      "SELECT key, value FROM site_stat"
+    ).all<{ key: string; value: number }>();
+    const values = new Map(rows.results.map((row) => [row.key, row.value]));
+
+    const total = values.get("models_total") ?? 0;
+    const fetched = values.get("models_fetched") ?? 0;
 
     return Response.json({
       success: true,
-      total_models: total?.c ?? 0,
-      detail_fetched: fetched?.c ?? 0,
-      detail_pending: (total?.c ?? 0) - (fetched?.c ?? 0),
-      scrape_errors: errors?.c ?? 0,
-      total_images: images?.c ?? 0,
-      total_tags: tags?.c ?? 0,
+      total_models: total,
+      detail_fetched: fetched,
+      detail_pending: Math.max(0, total - fetched),
+      fts_indexed: values.get("fts_indexed") ?? 0,
+      fts_ready: values.get("fts_ready") === 1,
+    });
+  } catch (e: any) {
+    return Response.json({ success: false, error: e.message }, { status: 500 });
+  }
+}
+
+/** Admin-only: `ADMIN_API_KEY` opens the search-index backfill. */
+function requireAdmin(request: Request, env: Env): Response | null {
+  const auth = request.headers.get("Authorization") || "";
+  const token = auth.startsWith("Bearer ") ? auth.slice(7) : auth;
+  if (!env.ADMIN_API_KEY || token !== env.ADMIN_API_KEY) {
+    return Response.json({ success: false, error: "unauthorized" }, { status: 401 });
+  }
+  return null;
+}
+
+/**
+ * POST /api/admin/fts/backfill — index the next window of pre-existing models.
+ *
+ * The id window is fixed (cursor + batch), not a row count, so the call is
+ * idempotent: the INSERT and the cursor move are one atomic batch. The window
+ * default keeps a day of runs under the free plan's 100k rows-written budget.
+ */
+async function handleFtsBackfill(request: Request, env: Env): Promise<Response> {
+  try {
+    let body: { batch?: number } = {};
+    try {
+      body = (await request.json()) as { batch?: number };
+    } catch {
+      // no body is fine; use the default window
+    }
+    const window = Math.min(Math.max(Math.floor(body.batch ?? 20000), 1), 50000);
+
+    const [cursor, seedMax, ready] = await Promise.all([
+      stat(env, "fts_cursor"),
+      stat(env, "fts_seed_max"),
+      stat(env, "fts_ready"),
+    ]);
+
+    if (ready === 1 || cursor >= seedMax) {
+      if (ready !== 1) {
+        await env.DB.prepare("UPDATE site_stat SET value = 1 WHERE key = 'fts_ready'").run();
+      }
+      return Response.json({
+        success: true, done: true, cursor, seed_max: seedMax, indexed_this_call: 0,
+      });
+    }
+
+    const next = Math.min(cursor + window, seedMax);
+    const results = await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO model_fts (rowid, title, title_en, slug)
+         SELECT id, title, title_en, slug FROM model
+         WHERE id > ?1 AND id <= ?2`
+      ).bind(cursor, next),
+      env.DB.prepare(
+        "UPDATE site_stat SET value = ?1 WHERE key = 'fts_cursor'"
+      ).bind(next),
+    ]);
+
+    const inserted = results[0]?.meta?.rows_written ?? 0;
+    const done = next >= seedMax;
+
+    await env.DB.batch([
+      env.DB.prepare(
+        "UPDATE site_stat SET value = value + ?1 WHERE key = 'fts_indexed'"
+      ).bind(inserted),
+      ...(done
+        ? [env.DB.prepare("UPDATE site_stat SET value = 1 WHERE key = 'fts_ready'")]
+        : []),
+    ]);
+
+    return Response.json({
+      success: true,
+      done,
+      cursor: next,
+      seed_max: seedMax,
+      indexed_this_call: inserted,
+    });
+  } catch (e: any) {
+    return Response.json({ success: false, error: e.message }, { status: 500 });
+  }
+}
+
+/** GET /api/admin/fts/status */
+async function handleFtsStatus(env: Env): Promise<Response> {
+  try {
+    const [cursor, seedMax, indexed, ready, total] = await Promise.all([
+      stat(env, "fts_cursor"),
+      stat(env, "fts_seed_max"),
+      stat(env, "fts_indexed"),
+      stat(env, "fts_ready"),
+      stat(env, "models_total"),
+    ]);
+    return Response.json({
+      success: true,
+      seed_max: seedMax,
+      cursor,
+      indexed,
+      total_models: total,
+      ready: ready === 1,
+      remaining: Math.max(0, seedMax - cursor),
     });
   } catch (e: any) {
     return Response.json({ success: false, error: e.message }, { status: 500 });
@@ -478,6 +594,33 @@ function handleCORS(request: Request): Response {
 
 // ── Public listing endpoints ────────────────────────────────────────
 
+/** Reads a counter from site_stat; 0 until the migration has run. */
+async function stat(env: Env, key: string): Promise<number> {
+  const row = await env.DB.prepare(
+    "SELECT value FROM site_stat WHERE key = ?1"
+  ).bind(key).first<{ value: number }>();
+  return row?.value ?? 0;
+}
+
+/** User text -> FTS5 MATCH expression: each word quoted, all of them required. */
+function ftsMatch(search: string): string {
+  return search
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((word) => `"${word.replace(/"/g, '""')}"`)
+    .join(" ");
+}
+
+function listColumns(prefix = ""): string {
+  return ["id", "slug", "title", "title_en", "type_text", "price_usd", "polygons",
+    "category_slug", "category_title", "category_title_en", "subcategory_title",
+    "subcategory_title_en", "platform", "render", "created_at", "slug_seeded_at"]
+    .map((column) => `${prefix}${column}`)
+    .join(", ");
+}
+
+const ORDER_BY = "ORDER BY COALESCE(version, created_at, slug_seeded_at) DESC";
+
 /** GET /api/models — paginated list with optional search & category filter */
 async function handleListModels(request: Request, env: Env): Promise<Response> {
   try {
@@ -488,44 +631,67 @@ async function handleListModels(request: Request, env: Env): Promise<Response> {
     const category = (url.searchParams.get("category") || "").trim();
     const offset = (page - 1) * limit;
 
-    // Build WHERE clause with numbered params — show ALL models, not just fetched ones
-    const conditions: string[] = [];
-    const values: any[] = [];
+    // Free-text search goes through FTS5 once the background backfill has
+    // finished. Until then it falls back to LIKE; the UI submits a search
+    // instead of querying per keystroke, because a LIKE that matches nothing
+    // still reads the whole table.
+    const useFts = search.length > 0 && (await stat(env, "fts_ready")) === 1;
+    const match = useFts ? ftsMatch(search) : "";
+    const like = `%${search}%`;
 
-    if (search) {
-      values.push(`%${search}%`);
-      conditions.push(`(title LIKE ?${values.length} OR title_en LIKE ?${values.length} OR slug LIKE ?${values.length})`);
+    // Totals: counters for browsing, a real count only for search.
+    let total: number;
+    if (useFts) {
+      const row = await env.DB.prepare(
+        `SELECT COUNT(*) AS c FROM model_fts JOIN model m ON m.id = model_fts.rowid
+         WHERE model_fts MATCH ?1${category ? " AND m.category_slug = ?2" : ""}`
+      ).bind(...(category ? [match, category] : [match])).first<{ c: number }>();
+      total = row?.c ?? 0;
+    } else if (search) {
+      const row = await env.DB.prepare(
+        `SELECT COUNT(*) AS c FROM model
+         WHERE (title LIKE ?1 OR title_en LIKE ?1 OR slug LIKE ?1)${category ? " AND category_slug = ?2" : ""}`
+      ).bind(...(category ? [like, category] : [like])).first<{ c: number }>();
+      total = row?.c ?? 0;
+    } else if (category) {
+      const row = await env.DB.prepare(
+        "SELECT count FROM category_stat WHERE slug = ?1"
+      ).bind(category).first<{ count: number }>();
+      total = row?.count ?? 0;
+    } else {
+      total = await stat(env, "models_total");
     }
-    if (category) {
-      values.push(category);
-      conditions.push(`category_slug = ?${values.length}`);
+
+    // The page. ORDER BY matches idx_model_sort, so this is a range scan rather
+    // than the full scan plus temp B-tree it used to be.
+    let rows: D1Result<ModelListRow>;
+    if (useFts) {
+      rows = await env.DB.prepare(
+        `SELECT ${listColumns("m.")} FROM model m
+         JOIN model_fts ON model_fts.rowid = m.id
+         WHERE model_fts MATCH ?1${category ? " AND m.category_slug = ?2" : ""}
+         ORDER BY COALESCE(m.version, m.created_at, m.slug_seeded_at) DESC
+         LIMIT ${limit} OFFSET ${offset}`
+      ).bind(...(category ? [match, category] : [match])).all<ModelListRow>();
+    } else if (search) {
+      rows = await env.DB.prepare(
+        `SELECT ${listColumns()} FROM model
+         WHERE (title LIKE ?1 OR title_en LIKE ?1 OR slug LIKE ?1)${category ? " AND category_slug = ?2" : ""}
+         ${ORDER_BY} LIMIT ${limit} OFFSET ${offset}`
+      ).bind(...(category ? [like, category] : [like])).all<ModelListRow>();
+    } else if (category) {
+      rows = await env.DB.prepare(
+        `SELECT ${listColumns()} FROM model WHERE category_slug = ?1
+         ${ORDER_BY} LIMIT ${limit} OFFSET ${offset}`
+      ).bind(category).all<ModelListRow>();
+    } else {
+      rows = await env.DB.prepare(
+        `SELECT ${listColumns()} FROM model ${ORDER_BY} LIMIT ${limit} OFFSET ${offset}`
+      ).all<ModelListRow>();
     }
 
-    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-
-    // Count total matching — only bind if there are values
-    let countSql = `SELECT COUNT(*) as c FROM model ${where}`;
-    const countRow = values.length > 0
-      ? await env.DB.prepare(countSql).bind(...values).first<{ c: number }>()
-      : await env.DB.prepare(countSql).first<{ c: number }>();
-    const total = countRow?.c ?? 0;
-
-    // Fetch page — LIMIT/OFFSET are integer literals (safe from injection since we parseInt them)
-    const sql = `SELECT id, slug, title, title_en, type_text, price_usd, polygons,
-                        category_slug, category_title, category_title_en,
-                        subcategory_title, subcategory_title_en,
-                        platform, render, created_at, slug_seeded_at
-                 FROM model ${where}
-                 ORDER BY COALESCE(version, created_at, slug_seeded_at) DESC
-                 LIMIT ${limit} OFFSET ${offset}`;
-
-    const rows = values.length > 0
-      ? await env.DB.prepare(sql).bind(...values).all<ModelListRow>()
-      : await env.DB.prepare(sql).all<ModelListRow>();
-
-    // Get first image for each model in this page
-    const modelIds = rows.results.map((r) => r.id);
-    const imagesMap = await getFirstImages(env, modelIds);
+    // One query for every first image on the page, rather than one per model.
+    const imagesMap = await getFirstImages(env, rows.results.map((r) => r.id));
 
     const models = rows.results.map((r) => ({
       ...r,
@@ -583,10 +749,12 @@ async function handleGetModel(slug: string, env: Env): Promise<Response> {
 /** GET /api/categories — distinct categories with counts */
 async function handleCategories(env: Env): Promise<Response> {
   try {
+    // Served from the trigger-maintained table; the old GROUP BY scanned all
+    // 1.2M models on every request.
     const rows = await env.DB.prepare(
-      `SELECT category_slug, category_title, category_title_en, COUNT(*) as count
-       FROM model WHERE category_slug IS NOT NULL
-       GROUP BY category_slug
+      `SELECT slug AS category_slug, title AS category_title,
+              title_en AS category_title_en, count
+       FROM category_stat
        ORDER BY count DESC`
     ).all<{ category_slug: string; category_title: string | null; category_title_en: string | null; count: number }>();
 
@@ -596,18 +764,20 @@ async function handleCategories(env: Env): Promise<Response> {
   }
 }
 
-/** Get first image (lowest sort) for each model id */
+/** Get the first image (lowest sort) for each model id, in one query. */
 async function getFirstImages(env: Env, modelIds: number[]): Promise<Map<number, string>> {
-  if (modelIds.length === 0) return new Map();
   const map = new Map<number, string>();
-  // D1 doesn't support WHERE model_id IN (...) with dynamic lists well,
-  // so query per model. For page sizes ≤100 this is fine.
-  const stmt = env.DB.prepare(
-    "SELECT web_path FROM model_image WHERE model_id = ?1 ORDER BY sort LIMIT 1"
-  );
-  for (const id of modelIds) {
-    const row = await stmt.bind(id).first<{ web_path: string }>();
-    if (row) map.set(id, row.web_path);
+  if (modelIds.length === 0) return map;
+
+  const placeholders = modelIds.map((_, index) => `?${index + 1}`).join(", ");
+  const rows = await env.DB.prepare(
+    `SELECT model_id, web_path, sort FROM model_image
+     WHERE model_id IN (${placeholders})
+     ORDER BY model_id, sort`
+  ).bind(...modelIds).all<{ model_id: number; web_path: string; sort: number | null }>();
+
+  for (const row of rows.results) {
+    if (!map.has(row.model_id)) map.set(row.model_id, row.web_path);
   }
   return map;
 }

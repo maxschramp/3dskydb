@@ -31,3 +31,6 @@ Thumbs.db
 .env
 .env.local
 *.secret
+
+# Wrangler local dev secrets
+cloudflare/worker/.dev.vars
