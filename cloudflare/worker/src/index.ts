@@ -350,10 +350,16 @@ async function handleExists(request: Request, env: Env): Promise<Response> {
 /** GET /api/stats — counters, not table scans */
 async function handleStats(env: Env): Promise<Response> {
   try {
-    const rows = await env.DB.prepare(
-      "SELECT key, value FROM site_stat"
-    ).all<{ key: string; value: number }>();
-    const values = new Map(rows.results.map((row) => [row.key, row.value]));
+    let values = new Map<string, number>();
+    try {
+      const rows = await env.DB.prepare(
+        "SELECT key, value FROM site_stat"
+      ).all<{ key: string; value: number }>();
+      values = new Map(rows.results.map((row) => [row.key, row.value]));
+    } catch {
+      // site_stat is created by migration 002; before that the site reports
+      // zeros rather than failing every request.
+    }
 
     const total = values.get("models_total") ?? 0;
     const fetched = values.get("models_fetched") ?? 0;
@@ -596,10 +602,15 @@ function handleCORS(request: Request): Response {
 
 /** Reads a counter from site_stat; 0 until the migration has run. */
 async function stat(env: Env, key: string): Promise<number> {
-  const row = await env.DB.prepare(
-    "SELECT value FROM site_stat WHERE key = ?1"
-  ).bind(key).first<{ value: number }>();
-  return row?.value ?? 0;
+  try {
+    const row = await env.DB.prepare(
+      "SELECT value FROM site_stat WHERE key = ?1"
+    ).bind(key).first<{ value: number }>();
+    return row?.value ?? 0;
+  } catch {
+    // Migration 002 has not run yet; behave as if every counter is zero.
+    return 0;
+  }
 }
 
 /** User text -> FTS5 MATCH expression: each word quoted, all of them required. */
@@ -619,7 +630,15 @@ function listColumns(prefix = ""): string {
     .join(", ");
 }
 
-const ORDER_BY = "ORDER BY COALESCE(version, created_at, slug_seeded_at) DESC";
+/**
+ * The list is ordered by rowid (id) because an index on
+ * COALESCE(version, created_at, slug_seeded_at) cannot be built on D1: a single
+ * query is capped at 30 seconds and the build takes 56 seconds locally, longer
+ * in D1. A rowid scan returns the newest rows first in constant time, and
+ * category pages use idx_model_category, which is already ordered by rowid
+ * within a category. Both cost a few dozen rows per page instead of 1.23M.
+ */
+const ORDER_BY = "ORDER BY id DESC";
 
 /** GET /api/models — paginated list with optional search & category filter */
 async function handleListModels(request: Request, env: Env): Promise<Response> {
@@ -632,12 +651,20 @@ async function handleListModels(request: Request, env: Env): Promise<Response> {
     const offset = (page - 1) * limit;
 
     // Free-text search goes through FTS5 once the background backfill has
-    // finished. Until then it falls back to LIKE; the UI submits a search
-    // instead of querying per keystroke, because a LIKE that matches nothing
-    // still reads the whole table.
+    // finished. The LIKE fallback scanned all 1.23M rows per query, which is
+    // the entire daily read budget, so until the index is ready search says so
+    // instead of running a scan that would take the site down.
     const useFts = search.length > 0 && (await stat(env, "fts_ready")) === 1;
+    if (search && !useFts) {
+      return Response.json({
+        success: true,
+        models: [],
+        pagination: { page, limit, total: 0, totalPages: 0 },
+        search_pending: true,
+        message: "Search is being rebuilt and will return shortly.",
+      });
+    }
     const match = useFts ? ftsMatch(search) : "";
-    const like = `%${search}%`;
 
     // Totals: counters for browsing, a real count only for search.
     let total: number;
@@ -646,12 +673,6 @@ async function handleListModels(request: Request, env: Env): Promise<Response> {
         `SELECT COUNT(*) AS c FROM model_fts JOIN model m ON m.id = model_fts.rowid
          WHERE model_fts MATCH ?1${category ? " AND m.category_slug = ?2" : ""}`
       ).bind(...(category ? [match, category] : [match])).first<{ c: number }>();
-      total = row?.c ?? 0;
-    } else if (search) {
-      const row = await env.DB.prepare(
-        `SELECT COUNT(*) AS c FROM model
-         WHERE (title LIKE ?1 OR title_en LIKE ?1 OR slug LIKE ?1)${category ? " AND category_slug = ?2" : ""}`
-      ).bind(...(category ? [like, category] : [like])).first<{ c: number }>();
       total = row?.c ?? 0;
     } else if (category) {
       const row = await env.DB.prepare(
@@ -662,23 +683,17 @@ async function handleListModels(request: Request, env: Env): Promise<Response> {
       total = await stat(env, "models_total");
     }
 
-    // The page. ORDER BY matches idx_model_sort, so this is a range scan rather
-    // than the full scan plus temp B-tree it used to be.
+    // The page. ORDER BY id DESC is a rowid scan, and a category is an index
+    // scan over idx_model_category, both ordered without a temp B-tree.
     let rows: D1Result<ModelListRow>;
     if (useFts) {
       rows = await env.DB.prepare(
         `SELECT ${listColumns("m.")} FROM model m
          JOIN model_fts ON model_fts.rowid = m.id
          WHERE model_fts MATCH ?1${category ? " AND m.category_slug = ?2" : ""}
-         ORDER BY COALESCE(m.version, m.created_at, m.slug_seeded_at) DESC
+         ORDER BY m.id DESC
          LIMIT ${limit} OFFSET ${offset}`
       ).bind(...(category ? [match, category] : [match])).all<ModelListRow>();
-    } else if (search) {
-      rows = await env.DB.prepare(
-        `SELECT ${listColumns()} FROM model
-         WHERE (title LIKE ?1 OR title_en LIKE ?1 OR slug LIKE ?1)${category ? " AND category_slug = ?2" : ""}
-         ${ORDER_BY} LIMIT ${limit} OFFSET ${offset}`
-      ).bind(...(category ? [like, category] : [like])).all<ModelListRow>();
     } else if (category) {
       rows = await env.DB.prepare(
         `SELECT ${listColumns()} FROM model WHERE category_slug = ?1
@@ -751,14 +766,20 @@ async function handleCategories(env: Env): Promise<Response> {
   try {
     // Served from the trigger-maintained table; the old GROUP BY scanned all
     // 1.2M models on every request.
-    const rows = await env.DB.prepare(
-      `SELECT slug AS category_slug, title AS category_title,
-              title_en AS category_title_en, count
-       FROM category_stat
-       ORDER BY count DESC`
-    ).all<{ category_slug: string; category_title: string | null; category_title_en: string | null; count: number }>();
+    let results: Array<{ category_slug: string; category_title: string | null; category_title_en: string | null; count: number }> = [];
+    try {
+      const rows = await env.DB.prepare(
+        `SELECT slug AS category_slug, title AS category_title,
+                title_en AS category_title_en, count
+         FROM category_stat
+         ORDER BY count DESC`
+      ).all<{ category_slug: string; category_title: string | null; category_title_en: string | null; count: number }>();
+      results = rows.results;
+    } catch {
+      // category_stat is created by migration 002 and seeded by 004.
+    }
 
-    return Response.json({ success: true, categories: rows.results });
+    return Response.json({ success: true, categories: results });
   } catch (e: any) {
     return Response.json({ success: false, error: e.message }, { status: 500 });
   }
