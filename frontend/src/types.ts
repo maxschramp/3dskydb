@@ -106,6 +106,8 @@ export interface ListResponse {
   success: boolean;
   models: ModelSummary[];
   pagination: Pagination;
+  search_pending?: boolean;
+  message?: string;
   error?: string;
 }
 

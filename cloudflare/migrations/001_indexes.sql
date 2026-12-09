@@ -1,14 +1,15 @@
--- 3dskydb — free-tier read fix, part 1 of 3: indexes
+-- 3dskydb — free-tier read fix: indexes (NOT APPLIED, kept for reference)
+--
+-- D1 caps a single query at 30 seconds. Building these indexes takes 56 seconds
+-- locally on the real 1.23M-row table, so the statement cannot complete through
+-- D1 and the migration is not used. The Worker orders by id DESC instead, which
+-- is a rowid scan, and category pages use the existing idx_model_category.
+--
+-- Do not apply this on the free plan; it will time out after spending the reads.
 --
 -- The list query ordered by COALESCE(version, created_at, slug_seeded_at), which
 -- no index could serve: SQLite scanned all 1.23M rows and sorted them in a temp
--- B-tree on every page request. The expression index makes the same ORDER BY a
--- range scan of the first `limit` rows (measured: 60s -> 2ms locally).
---
--- Apply:  npx wrangler d1 execute 3dskydb --remote --file=cloudflare/migrations/001_indexes.sql
--- Cost:   one full read of `model` per index (about 1.23M rows each). Run this on
---         its own day: two indexes plus the count seeds in 002 exceed the 5M/day
---         free read budget if applied together.
+-- B-tree on every page request.
 
 CREATE INDEX IF NOT EXISTS idx_model_sort
   ON model(COALESCE(version, created_at, slug_seeded_at) DESC);

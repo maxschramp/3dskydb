@@ -16,6 +16,7 @@ export default function ModelList() {
 
   const [models, setModels] = useState<ModelSummary[]>([]);
   const [pagination, setPagination] = useState<Pagination | null>(null);
+  const [searchPending, setSearchPending] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -32,6 +33,7 @@ export default function ModelList() {
       if (data.success) {
         setModels(data.models);
         setPagination(data.pagination);
+        setSearchPending(Boolean(data.search_pending));
       } else {
         setError(data.error || 'Unknown error');
       }
@@ -100,8 +102,19 @@ export default function ModelList() {
       {/* Empty */}
       {!loading && models.length === 0 && (
         <div className="text-center py-16 text-gray-400">
-          <p className="text-lg">No models found.</p>
-          <p className="text-sm mt-1">Try a different category.</p>
+          {searchPending ? (
+            <>
+              <p className="text-lg">Search is being rebuilt.</p>
+              <p className="text-sm mt-1">
+                It returns in about two weeks. Browsing and categories are unaffected.
+              </p>
+            </>
+          ) : (
+            <>
+              <p className="text-lg">No models found.</p>
+              <p className="text-sm mt-1">Try a different category.</p>
+            </>
+          )}
         </div>
       )}
 
