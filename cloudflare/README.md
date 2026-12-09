@@ -1,5 +1,9 @@
 # 3dskydb → Cloudflare Setup
 
+> The free-plan query shape, the migration order and the search-index backfill are in
+> [`DEPLOY_FREE_TIER.md`](./DEPLOY_FREE_TIER.md). On this workstation `npx` shims fail; call
+> `node node_modules/wrangler/bin/wrangler.js` in place of `npx wrangler` below.
+
 ## 1. One-time: Create D1 database
 
 ```bash
